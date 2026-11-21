@@ -256,6 +256,29 @@ async def stream_cli_lines(
             await stderr_task
 
 
+#: How long a killed child may take to be reaped before the caller moves on.
+_REAP_SECONDS = 5.0
+
+
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
+    """Kill `proc` if it still runs and wait for it to be gone.
+
+    Called from a `finally`, so it can run while a `CancelledError` is
+    already on its way out. The wait is shielded: a second cancel stops
+    this coroutine waiting, but the wait itself finishes, so the child is
+    still reaped and the `CancelledError` is not swallowed. The wait is
+    bounded as well, so a child that ignores the kill cannot hold the
+    request. The streaming path (`stream_cli_lines`) ends its child the
+    same way.
+    """
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(proc.wait()), _REAP_SECONDS)
+
+
 async def run_cli(
     argv: list[str],
     *,
@@ -298,13 +321,17 @@ async def run_cli(
             timeout=timeout_seconds,
         )
     except TimeoutError as e:
-        proc.kill()
-        await proc.wait()
         raise BackendTimeout(
             f"CLI {argv[0]!r} did not respond within {timeout_seconds}s; killed. "
             f"Raise requestTimeoutSeconds on this driver if it needs longer.",
             limit_seconds=timeout_seconds,
         ) from e
+    finally:
+        # Any way out of the wait but a normal return -- a timeout, or the
+        # request's task being cancelled because the client went away --
+        # ends the child. Without this a cancelled request left the CLI
+        # running, and spending subscription quota, until its timeout.
+        await _kill_and_reap(proc)
 
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     return CliResult(
