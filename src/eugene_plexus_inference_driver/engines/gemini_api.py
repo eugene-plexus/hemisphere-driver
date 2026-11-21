@@ -77,6 +77,7 @@ from ..transcription import TranscriptionRefusal
 from ..videos_out import VideoRefusal
 from . import _gemini_wire as wire
 from ._catalogue import _LIST_TIMEOUT, Catalogue, CatalogueError
+from ._redact import redact
 from ._subprocess import BackendTimeout, CliError
 from .base import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -282,9 +283,7 @@ class GeminiApiEngine:
 
     def _scrub(self, text: str) -> str:
         """Nothing this driver says may carry the key, whatever echoed it."""
-        if self._api_key:
-            text = text.replace(self._api_key, "<redacted>")
-        return re.sub(r"(?i)(key=)[^&\s\"']+", r"\1<redacted>", text)
+        return redact(text, self._api_key)
 
     @contextlib.contextmanager
     def _guard(self, what: str) -> Iterator[None]:

@@ -139,6 +139,7 @@ from ._catalogue import (
     with_openrouter_images,
     with_openrouter_videos,
 )
+from ._redact import redact
 from ._subprocess import BackendTimeout, CliError, ToolsRefused
 from ._thinking import ThinkingFilter, apply_thinking_mode, strip_thinking_blocks
 from .base import (
@@ -4847,5 +4848,5 @@ def _detail(usage: dict[str, Any], group: str, key: str) -> int | None:
 
 
 def _redact(text: str) -> str:
-    """Best-effort redaction of API keys that might appear in error bodies."""
-    return text.replace("Bearer ", "Bearer <redacted>")
+    """Take credentials out of an upstream error body (see `_redact.redact`)."""
+    return redact(text)
