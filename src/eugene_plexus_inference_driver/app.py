@@ -317,6 +317,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         paths={
             "/v1/generate",
             "/v1/generate/stream",
+            "/v1/generate/count",
             "/v1/embed",
             "/v1/rerank",
             "/v1/decide",

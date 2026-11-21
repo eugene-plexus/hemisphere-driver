@@ -18,6 +18,7 @@ from eugene_plexus_inference_driver import body_limit
 BOUNDED = [
     "/v1/generate",
     "/v1/generate/stream",
+    "/v1/generate/count",
     "/v1/embed",
     "/v1/rerank",
     "/v1/decide",
