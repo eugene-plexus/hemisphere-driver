@@ -1097,14 +1097,17 @@ class OpenAiCompatibleHttpEngine:
     async def _stream(
         self, request: GenerateRequest, slot: int | None, *, assemble_audio: bool = False
     ) -> AsyncGenerator[Chunk, None]:
-        async for chunk in _compat_stream.stream_chat(
-            self,
-            request,
-            slot,
-            assemble_audio=assemble_audio,
-            generating_progress_seconds=_GENERATING_PROGRESS_SECONDS,
-        ):
-            yield chunk
+        async with contextlib.aclosing(
+            _compat_stream.stream_chat(
+                self,
+                request,
+                slot,
+                assemble_audio=assemble_audio,
+                generating_progress_seconds=_GENERATING_PROGRESS_SECONDS,
+            )
+        ) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     async def probe_completion(self) -> tuple[bool, bool]:
         return await _compat_stream.probe_completion(self)
@@ -1124,8 +1127,11 @@ class OpenAiCompatibleHttpEngine:
     async def _complete_stream(
         self, request: GenerateRequest, slot: int | None = None
     ) -> AsyncGenerator[Chunk, None]:
-        async for chunk in _compat_stream.complete_raw_stream(self, request, slot):
-            yield chunk
+        async with contextlib.aclosing(
+            _compat_stream.complete_raw_stream(self, request, slot)
+        ) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     # -- audio, image & video (_compat_media) ---------------------------------
 
@@ -1133,8 +1139,9 @@ class OpenAiCompatibleHttpEngine:
         return _compat_media.speech_formats(self, target)
 
     async def speak(self, request: SpeakRequest) -> AsyncGenerator[bytes, None]:
-        async for chunk in _compat_media.speak(self, request):
-            yield chunk
+        async with contextlib.aclosing(_compat_media.speak(self, request)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     async def transcribe(self, request: TranscribeRequest, audio: bytes) -> TranscribeResponse:
         return await _compat_media.transcribe(self, request, audio)
@@ -1161,8 +1168,11 @@ class OpenAiCompatibleHttpEngine:
     async def image_stream(
         self, request: ImageRequest, uploads: list[bytes], mask: bytes | None
     ) -> AsyncGenerator[ImagePartial | ImageResponse, None]:
-        async for item in _compat_media.image_stream(self, request, uploads, mask):
-            yield item
+        async with contextlib.aclosing(
+            _compat_media.image_stream(self, request, uploads, mask)
+        ) as items:
+            async for item in items:
+                yield item
 
     def _video_source(self) -> None:
         _compat_media.ensure_video_source(self)
@@ -1174,8 +1184,9 @@ class OpenAiCompatibleHttpEngine:
         return await _compat_media.video_job(self, job_id)
 
     async def video_content(self, job_id: str) -> AsyncGenerator[bytes, None]:
-        async for chunk in _compat_media.video_content(self, job_id):
-            yield chunk
+        async with contextlib.aclosing(_compat_media.video_content(self, job_id)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     # -- embeddings, rerank, moderation & probes (_compat_embeddings) ---------
 

@@ -7,6 +7,7 @@ Internal module composed by `engines/openai_compat_http.py`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -273,8 +274,9 @@ async def stream_chat(
 ) -> AsyncGenerator[Chunk, None]:
     """Token-by-token chat streaming over upstream's SSE."""
     if request.completion is not None:
-        async for chunk in engine._complete_stream(request, slot):
-            yield chunk
+        async with contextlib.aclosing(engine._complete_stream(request, slot)) as chunks:
+            async for chunk in chunks:
+                yield chunk
         return
     progress_interval = (
         _GENERATING_PROGRESS_SECONDS
