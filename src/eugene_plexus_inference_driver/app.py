@@ -323,6 +323,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/v1/decide",
             "/v1/speak",
             "/v1/moderate",
+            "/v1/config",
+            "/v1/config/test",
         },
         # P3b: 25 MiB of audio is 33.4 MiB of base64, plus the fields.
         limits={

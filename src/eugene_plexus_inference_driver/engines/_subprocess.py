@@ -10,9 +10,131 @@ import asyncio
 import contextlib
 import os
 import shutil
+import signal
+import subprocess
+import sys
 import time
 from collections.abc import AsyncGenerator, Collection
 from dataclasses import dataclass
+from typing import Any
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _PROCESS_ASSIGN_JOB = 0x0101  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+
+    class _JobObjectBasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JobObjectExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JobObjectBasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    def _win32_kernel32() -> ctypes.WinDLL:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, ctypes.c_uint]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        return k32
+
+    _KERNEL32: ctypes.WinDLL | None = None
+
+    def _get_kernel32() -> ctypes.WinDLL:
+        global _KERNEL32
+        if _KERNEL32 is None:
+            _KERNEL32 = _win32_kernel32()
+        return _KERNEL32
+
+    def _attach_job_object(pid: int) -> int | None:
+        """Put `pid` in a kill-on-close Job Object so terminating/closing it
+        ends the whole child process tree (Node wrappers, shell shims, etc.)."""
+        k32 = _get_kernel32()
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JobObjectExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            k32.CloseHandle(job)
+            return None
+        proc_handle = k32.OpenProcess(_PROCESS_ASSIGN_JOB, False, pid)
+        if not proc_handle:
+            k32.CloseHandle(job)
+            return None
+        try:
+            assigned = bool(k32.AssignProcessToJobObject(job, proc_handle))
+        finally:
+            k32.CloseHandle(proc_handle)
+        if not assigned:
+            k32.CloseHandle(job)
+            return None
+        return int(job)
+
+    def _close_job_object(job: int | None, *, terminate: bool) -> None:
+        if job is None:
+            return
+        k32 = _get_kernel32()
+        try:
+            if terminate:
+                k32.TerminateJobObject(job, 1)
+        finally:
+            k32.CloseHandle(job)
+else:
+
+    def _attach_job_object(pid: int) -> int | None:
+        return None
+
+    def _close_job_object(job: int | None, *, terminate: bool) -> None:
+        return None
+
 
 # Forced-UTF-8 environment for child processes. The smoke test on
 # 2026-05-09 surfaced em-dashes coming back as `â€"` triple-byte
@@ -161,6 +283,32 @@ class CliResult:
     elapsed_ms: int
 
 
+async def _spawn_cli(
+    argv: list[str],
+    *,
+    stdin_input: bytes | None,
+    drop_env: Collection[str],
+) -> tuple[asyncio.subprocess.Process, int | None]:
+    """Spawn a CLI subprocess in its own process tree so cancel/timeout kills
+    grandchildren too (Windows Job Object with KILL_ON_JOB_CLOSE; POSIX new
+    session + process-group kill)."""
+    spawn_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        spawn_kwargs["start_new_session"] = True
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE if stdin_input is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_utf8_subprocess_env(drop_env),
+        **spawn_kwargs,
+    )
+    job = _attach_job_object(proc.pid)
+    return proc, job
+
+
 async def stream_cli_lines(
     argv: list[str],
     *,
@@ -180,7 +328,7 @@ async def stream_cli_lines(
       * **The child dies with the iterator.** A consumer that stops
         early -- which is what a client disconnecting mid-stream looks
         like from here -- runs the `finally`, which kills the process
-        rather than leaving a model generating into a closed pipe.
+        tree rather than leaving a model generating into a closed pipe.
       * **The timeout covers the whole stream**, not one read, because a
         CLI that emits one line and then wedges is the case worth
         bounding.
@@ -200,13 +348,7 @@ async def stream_cli_lines(
         raise CliError(f"binary {binary!r} not found on PATH")
     argv = [resolved, *argv[1:]]
 
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE if stdin_input is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_utf8_subprocess_env(drop_env),
-    )
+    proc, job = await _spawn_cli(argv, stdin_input=stdin_input, drop_env=drop_env)
     assert proc.stdout is not None
 
     async def _drain_stderr() -> bytes:
@@ -246,11 +388,7 @@ async def stream_cli_lines(
             stderr = (await stderr_task).decode("utf-8", "replace").strip()
             raise CliError(f"{binary} exited {proc.returncode}: {stderr or '<no stderr>'}")
     finally:
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await proc.wait()
+        await _kill_and_reap(proc, job)
         stderr_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await stderr_task
@@ -260,8 +398,9 @@ async def stream_cli_lines(
 _REAP_SECONDS = 5.0
 
 
-async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
-    """Kill `proc` if it still runs and wait for it to be gone.
+async def _kill_and_reap(proc: asyncio.subprocess.Process, job: int | None = None) -> None:
+    """Kill `proc` and its entire child tree if still running, reap it, and
+    release any Job Object handle.
 
     Called from a `finally`, so it can run while a `CancelledError` is
     already on its way out. The wait is shielded: a second cancel stops
@@ -271,12 +410,25 @@ async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
     request. The streaming path (`stream_cli_lines`) ends its child the
     same way.
     """
-    if proc.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        proc.kill()
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(proc.wait()), _REAP_SECONDS)
+    try:
+        if proc.returncode is not None:
+            return
+        if sys.platform == "win32":
+            if job is not None:
+                _close_job_object(job, terminate=True)
+                job = None
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(proc.wait()), _REAP_SECONDS)
+    finally:
+        _close_job_object(job, terminate=False)
 
 
 async def run_cli(
@@ -308,13 +460,7 @@ async def run_cli(
     argv = [resolved, *argv[1:]]
 
     start = time.perf_counter()
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE if stdin_input is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_utf8_subprocess_env(drop_env),
-    )
+    proc, job = await _spawn_cli(argv, stdin_input=stdin_input, drop_env=drop_env)
     try:
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(input=stdin_input),
@@ -329,9 +475,9 @@ async def run_cli(
     finally:
         # Any way out of the wait but a normal return -- a timeout, or the
         # request's task being cancelled because the client went away --
-        # ends the child. Without this a cancelled request left the CLI
-        # running, and spending subscription quota, until its timeout.
-        await _kill_and_reap(proc)
+        # ends the child tree. Without this a cancelled request left the CLI
+        # (or its wrapped child) running and spending subscription quota.
+        await _kill_and_reap(proc, job)
 
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     return CliResult(

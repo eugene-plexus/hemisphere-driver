@@ -9,6 +9,7 @@ use a small Python child, never a real `claude` or `codex`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import os
 import sys
@@ -18,9 +19,41 @@ from pathlib import Path
 
 import pytest
 
-from eugene_plexus_inference_driver.engines._subprocess import BackendTimeout, CliResult, run_cli
+from eugene_plexus_inference_driver.engines._subprocess import (
+    BackendTimeout,
+    CliResult,
+    run_cli,
+    stream_cli_lines,
+)
 
 _SLEEPER = "import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+_PARENT_WITH_GRANDCHILD = (
+    "import os, subprocess, sys, time\n"
+    "child = subprocess.Popen([sys.executable, '-c', sys.argv[3], sys.argv[2]])\n"
+    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "print('ready', flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+def _force_kill(pid: int) -> None:
+    """Cleanup helper so a failing test never leaves a sleeper behind."""
+    if not _alive(pid):
+        return
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+        if handle:
+            try:
+                kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+    else:
+        import signal
+
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def _alive(pid: int) -> bool:
@@ -122,3 +155,118 @@ async def test_a_timeout_still_kills_the_child_and_keeps_its_message(tmp_path: P
     assert "did not respond within 5.0s; killed" in str(caught.value)
     assert "requestTimeoutSeconds" in str(caught.value)
     assert await _until(lambda: not _alive(int(pid_file.read_text())), 5)
+
+
+async def test_cancelling_run_cli_kills_the_entire_child_tree(tmp_path: Path) -> None:
+    """inference-driver#14: cancelling must kill grandchildren (e.g. Node/shell wrappers)."""
+    parent_file = tmp_path / "parent.pid"
+    grandchild_file = tmp_path / "grandchild.pid"
+    task = asyncio.create_task(
+        run_cli(
+            [
+                sys.executable,
+                "-c",
+                _PARENT_WITH_GRANDCHILD,
+                str(parent_file),
+                str(grandchild_file),
+                _SLEEPER,
+            ],
+            timeout_seconds=120.0,
+        )
+    )
+    assert await _until(
+        lambda: (
+            parent_file.exists()
+            and parent_file.read_text() != ""
+            and grandchild_file.exists()
+            and grandchild_file.read_text() != ""
+        ),
+        15,
+    ), "parent and grandchild never started"
+    parent_pid = int(parent_file.read_text())
+    grandchild_pid = int(grandchild_file.read_text())
+    try:
+        assert _alive(parent_pid) and _alive(grandchild_pid)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert await _until(lambda: not _alive(parent_pid), 5), (
+            f"parent {parent_pid} outlived cancelled run_cli"
+        )
+        assert await _until(lambda: not _alive(grandchild_pid), 5), (
+            f"grandchild {grandchild_pid} outlived cancelled run_cli"
+        )
+    finally:
+        _force_kill(grandchild_pid)
+        _force_kill(parent_pid)
+
+
+async def test_stream_cli_lines_close_kills_the_entire_child_tree(tmp_path: Path) -> None:
+    """Closing `stream_cli_lines` early also terminates the entire process tree."""
+    parent_file = tmp_path / "parent.pid"
+    grandchild_file = tmp_path / "grandchild.pid"
+    stream = stream_cli_lines(
+        [
+            sys.executable,
+            "-c",
+            _PARENT_WITH_GRANDCHILD,
+            str(parent_file),
+            str(grandchild_file),
+            _SLEEPER,
+        ],
+        timeout_seconds=120.0,
+    )
+    first = await anext(stream)
+    assert first == "ready"
+    assert await _until(
+        lambda: grandchild_file.exists() and grandchild_file.read_text() != "",
+        15,
+    ), "grandchild never started"
+    parent_pid = int(parent_file.read_text())
+    grandchild_pid = int(grandchild_file.read_text())
+    try:
+        assert _alive(parent_pid) and _alive(grandchild_pid)
+
+        await stream.aclose()
+
+        assert await _until(lambda: not _alive(parent_pid), 5), (
+            f"parent {parent_pid} outlived closed stream_cli_lines"
+        )
+        assert await _until(lambda: not _alive(grandchild_pid), 5), (
+            f"grandchild {grandchild_pid} outlived closed stream_cli_lines"
+        )
+    finally:
+        _force_kill(grandchild_pid)
+        _force_kill(parent_pid)
+
+
+async def test_timeout_kills_the_entire_child_tree(tmp_path: Path) -> None:
+    """A timeout on `run_cli` also terminates grandchildren in the process tree."""
+    parent_file = tmp_path / "parent.pid"
+    grandchild_file = tmp_path / "grandchild.pid"
+    with pytest.raises(BackendTimeout):
+        await run_cli(
+            [
+                sys.executable,
+                "-c",
+                _PARENT_WITH_GRANDCHILD,
+                str(parent_file),
+                str(grandchild_file),
+                _SLEEPER,
+            ],
+            timeout_seconds=2.5,
+        )
+    parent_pid = int(parent_file.read_text())
+    grandchild_pid = int(grandchild_file.read_text())
+    try:
+        assert await _until(lambda: not _alive(parent_pid), 5), (
+            f"parent {parent_pid} outlived timed-out run_cli"
+        )
+        assert await _until(lambda: not _alive(grandchild_pid), 5), (
+            f"grandchild {grandchild_pid} outlived timed-out run_cli"
+        )
+    finally:
+        _force_kill(grandchild_pid)
+        _force_kill(parent_pid)

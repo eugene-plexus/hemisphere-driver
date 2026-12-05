@@ -160,6 +160,23 @@ from .base import (
 # minutes a generation is allowed.
 _COUNT_TIMEOUT_SECONDS = 30.0
 
+#: Per-request fields that `mlx_lm.server` interprets as dynamic local-path or
+#: HuggingFace Hub loads (inference-driver#15). Never forwarded upstream.
+_FORBIDDEN_UPSTREAM_FIELDS = frozenset({"adapters", "draft_model"})
+
+
+def _sanitize_upstream_payload(
+    payload: dict[str, Any], *, upstream_model: str | None = None
+) -> dict[str, Any]:
+    """Strip forbidden dynamic-load fields and pin `model` to the configured
+    upstream identifier at the wire boundary (inference-driver#15)."""
+    for forbidden in _FORBIDDEN_UPSTREAM_FIELDS:
+        payload.pop(forbidden, None)
+    if upstream_model is not None:
+        payload["model"] = upstream_model
+    return payload
+
+
 log = logging.getLogger(__name__)
 _IMAGE_ERROR_HINT = (
     "Image request refused by the backend. Check the loaded vision model/projector "
@@ -2365,7 +2382,9 @@ class OpenAiCompatibleHttpEngine:
         target = self.resolve_model(request.model)
         forced = await self._forced_tool(request)
         await self._know_if_llama_cpp(request)
-        payload = self._payload_for(request, target, forced)
+        payload = _sanitize_upstream_payload(
+            self._payload_for(request, target, forced), upstream_model=target.upstream
+        )
         if slot is not None:
             payload["id_slot"] = slot
         hint = _attachment_hint(attachment_kinds(request.messages))
@@ -2574,7 +2593,9 @@ class OpenAiCompatibleHttpEngine:
         target = self.resolve_model(request.model)
         forced = await self._forced_tool(request)
         await self._know_if_llama_cpp(request)
-        payload = self._payload_for(request, target, forced)
+        payload = _sanitize_upstream_payload(
+            self._payload_for(request, target, forced), upstream_model=target.upstream
+        )
         if slot is not None:
             payload["id_slot"] = slot
         # A forced call's arguments arrive as text and are not the answer:
@@ -3138,7 +3159,10 @@ class OpenAiCompatibleHttpEngine:
                 )
             return (
                 "/api/generate",
-                ollama_payload(request, target.upstream, stream=stream),
+                _sanitize_upstream_payload(
+                    ollama_payload(request, target.upstream, stream=stream),
+                    upstream_model=target.upstream,
+                ),
                 "ollama",
             )
         refuse_uncarried(request, CARRIED)
@@ -3149,11 +3173,18 @@ class OpenAiCompatibleHttpEngine:
                     f"suffix: {target.id!r} does not fill in the middle on this backend; send the "
                     "prompt alone, or a model whose fill_in_middle is true"
                 )
-            route = "/infill", infill_payload(request, stream=stream), "infill"
+            route = (
+                "/infill",
+                _sanitize_upstream_payload(infill_payload(request, stream=stream)),
+                "infill",
+            )
         else:
             route = (
                 "/v1/completions",
-                openai_payload(request, target.upstream, stream=stream),
+                _sanitize_upstream_payload(
+                    openai_payload(request, target.upstream, stream=stream),
+                    upstream_model=target.upstream,
+                ),
                 "openai",
             )
         if slot is not None:
@@ -3954,7 +3985,10 @@ class OpenAiCompatibleHttpEngine:
             )
         if self._dialect.openai_parameters:
             raise TokenCountUnsupported("OpenAI's own API cannot count a chat prompt here")
-        payload = self._payload_for(request, self.resolve_model(request.model))
+        target = self.resolve_model(request.model)
+        payload = _sanitize_upstream_payload(
+            self._payload_for(request, target), upstream_model=target.upstream
+        )
         client = self._client()
         try:
             rendered = await client.post(

@@ -23,6 +23,9 @@ BOUNDED = [
     "/v1/rerank",
     "/v1/decide",
     "/v1/speak",
+    "/v1/moderate",
+    "/v1/config",
+    "/v1/config/test",
 ]
 
 
@@ -47,3 +50,14 @@ OWN_LIMIT = ["/v1/transcribe", "/v1/image", "/v1/image/stream", "/v1/video"]
 def test_a_declared_length_past_the_limit_is_refused_unread(client: TestClient, path: str) -> None:
     response = client.post(path, content=b"{}", headers={"content-length": "9" * 5000})
     assert response.status_code == 413, response.text
+
+
+def test_patch_config_body_past_the_limit_is_refused(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(body_limit, "MAX_BODY_BYTES", 128)
+    chunked = client.patch("/v1/config", content=iter([b" " * 80, b" " * 80]))
+    assert chunked.status_code == 413, chunked.text
+
+    declared = client.patch("/v1/config", content=b"{}", headers={"content-length": "9" * 5000})
+    assert declared.status_code == 413, declared.text
