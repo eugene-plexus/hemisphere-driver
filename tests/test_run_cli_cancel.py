@@ -79,9 +79,18 @@ def _alive(pid: int) -> bool:
     # A zombie still answers signal 0; the child is ours, so a reaped one is gone.
     try:
         reaped, _ = os.waitpid(pid, os.WNOHANG)
+        return reaped == 0
     except ChildProcessError:
-        return False
-    return reaped == 0
+        # Not a direct child (e.g., a grandchild): `os.kill(pid, 0)` already
+        # confirmed the PID exists; on Linux exclude zombies via /proc/<pid>/stat.
+        proc_stat = Path(f"/proc/{pid}/stat")
+        if proc_stat.exists():
+            try:
+                state = proc_stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+                return state != "Z"
+            except (OSError, IndexError):
+                return False
+        return True
 
 
 async def _until(predicate: Callable[[], bool], seconds: float) -> bool:
